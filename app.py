@@ -42,7 +42,8 @@ def _read_version():
     version_file = os.path.join(os.path.dirname(__file__), 'version')
     try:
         with open(version_file, 'r', encoding='utf-8') as f:
-            value = f.read().strip()
+            # 只读必要长度，避免异常大的 version 文件整体读入内存
+            value = f.read(MAX_VERSION_LENGTH + 1).strip()
     except OSError:
         return 'unknown'
     return value if _is_valid_version(value) else 'unknown'
@@ -75,12 +76,16 @@ def _parse_version_tuple(version):
     """
     将版本号解析为整数元组用于比较，如 '1.10' -> (1, 10)。
 
+    末尾的 0 会被忽略，'1.86.0' 与 '1.86' 视为同一版本。
     非法或超长输入返回 ()，避免 int() 因超长数字抛异常
     （Python 3.11+ 默认限制 4300 位数字）。
     """
     if not _is_valid_version(version):
         return ()
-    return tuple(int(x) for x in str(version).split('.'))
+    parts = [int(x) for x in str(version).split('.')]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
 
 def _fetch_version_from(url):
