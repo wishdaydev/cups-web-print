@@ -114,28 +114,24 @@ def fetch_remote_version():
     """
     从远端获取版本号（权威源优先 + CDN 兜底，带超时与重试）
 
-    优先返回 GitHub raw 的版本号（无缓存、始终最新），避免 CDN 缓存导致
-    推送新版本后最长 12 小时内误报"已是最新版本"。
-    仅当 raw 全部失败时才降级使用 jsDelivr 的值（可能陈旧，但好过检查失败）。
-
-    CDN 兜底策略：每一轮都先请求权威源 raw，失败则立即请求 CDN。
-    连续 UPDATE_CHECK_RETRIES 轮后仍拿不到 raw 时，返回期间取得的 CDN 版本
-    （可能陈旧，但好过检查失败）；全部失败返回 None。
+    每轮先请求 GitHub raw（无缓存、始终最新），失败则请求 jsDelivr CDN。
+    任一轮任一源取到版本号就立即返回，不会为了 raw 新鲜度跑满所有轮次。
+    只有连续 UPDATE_CHECK_RETRIES 轮两个源都失败时才返回 None。
+    CDN 可能陈旧，但好过检查失败。
 
     Returns:
         str: 远程版本号（纯数字），全部失败返回 None
     """
-    cdn_fallback = None
     for attempt in range(1, UPDATE_CHECK_RETRIES + 1):
         raw = _fetch_version_from(GITHUB_RAW_VERSION_URL)
         if raw:
             return raw
         cdn = _fetch_version_from(GITHUB_CDN_VERSION_URL)
         if cdn:
-            cdn_fallback = cdn
+            return cdn
         if attempt < UPDATE_CHECK_RETRIES:
             time.sleep(UPDATE_CHECK_BACKOFF)
-    return cdn_fallback
+    return None
 
 
 def check_for_updates():
