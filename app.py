@@ -23,13 +23,30 @@ import tempfile
 from i18n import t, msg, get_request_lang
 
 # 应用版本号：从根目录 version 文件读取（纯数字，如 1.8），显示时加 v 前缀
+VERSION_PATTERN = re.compile(r'\d+(\.\d+)*')
+# 版本号长度上限：正常版本号只有几个字符。限制长度可避免超长数字触发
+# int() 的位数上限（Python 3.11+ 默认 4300 位）以及污染日志。
+MAX_VERSION_LENGTH = 32
+
+
+def _is_valid_version(version):
+    """版本号必须是纯数字点分格式（如 1.86），且长度受限。"""
+    if not version or version == 'unknown':
+        return False
+    text = str(version)
+    return len(text) <= MAX_VERSION_LENGTH and bool(VERSION_PATTERN.fullmatch(text))
+
+
 def _read_version():
+    """读取本地版本号；文件缺失或格式不合法时返回 'unknown'。"""
     version_file = os.path.join(os.path.dirname(__file__), 'version')
     try:
         with open(version_file, 'r', encoding='utf-8') as f:
-            return f.read().strip()
+            value = f.read().strip()
     except OSError:
         return 'unknown'
+    return value if _is_valid_version(value) else 'unknown'
+
 
 APP_VERSION = _read_version()
 DISPLAY_VERSION = f"v{APP_VERSION}" if APP_VERSION != 'unknown' else 'unknown'
@@ -42,32 +59,53 @@ GITHUB_CDN_VERSION_URL = 'https://cdn.jsdelivr.net/gh/wishday/cups-web-print@mai
 UPDATE_CHECK_TIMEOUT = 10  # 单次请求超时（秒）
 UPDATE_CHECK_RETRIES = 3   # 失败最大重试轮数（每轮先取权威源，再取 CDN 兜底）
 UPDATE_CHECK_BACKOFF = 1   # 重试间隔（秒）
+UPDATE_CHECK_MIN_INTERVAL = 30 * 60  # 两次检查的最小间隔（秒），避免频繁刷新反复请求上游
+MAX_VERSION_RESPONSE_BYTES = 64      # 远程 version 文件允许的最大字节数
 
 # 更新检查状态（模块级，线程安全）
 update_check = {
     'status': 'idle',          # idle / checking / up-to-date / update-available / error
     'latest': None,            # 远程最新版本（纯数字）
     'checked_at': None,        # 检查完成时间
-    'error': None,             # 失败原因
+    'error_code': None,        # i18n 消息码，由 API 按请求语言渲染
 }
 update_check_lock = threading.Lock()
 
 
 def _parse_version_tuple(version):
-    """将版本号解析为整数元组用于比较，如 '1.10' -> (1, 10)"""
-    if not version:
+    """
+    将版本号解析为整数元组用于比较，如 '1.10' -> (1, 10)。
+
+    非法或超长输入返回 ()，避免 int() 因超长数字抛异常
+    （Python 3.11+ 默认限制 4300 位数字）。
+    """
+    if not _is_valid_version(version):
         return ()
-    return tuple(int(x) for x in re.findall(r'\d+', str(version)))
+    return tuple(int(x) for x in str(version).split('.'))
 
 
 def _fetch_version_from(url):
     """请求单个源获取版本号；成功返回纯数字字符串，失败或格式无效返回 None"""
     try:
         with urllib.request.urlopen(url, timeout=UPDATE_CHECK_TIMEOUT) as resp:
-            text = resp.read().decode('utf-8').strip()
-        if re.fullmatch(r'\d+(\.\d+)*', text):
+            # 版本文件只有几个字节，先看 Content-Length，避免上游异常时读取超大响应
+            content_length = resp.headers.get('Content-Length')
+            if content_length is not None:
+                try:
+                    if int(content_length) > MAX_VERSION_RESPONSE_BYTES:
+                        logger.warning(f"远程版本文件过大，已忽略：{url}（Content-Length={content_length}）")
+                        return None
+                except ValueError:
+                    pass
+            # 多读 1 字节用于判断是否超限，避免把整个响应读进内存
+            data = resp.read(MAX_VERSION_RESPONSE_BYTES + 1)
+        if len(data) > MAX_VERSION_RESPONSE_BYTES:
+            logger.warning(f"远程版本文件过大，已忽略：{url}")
+            return None
+        text = data.decode('utf-8', errors='replace').strip()
+        if _is_valid_version(text):
             return text
-        logger.warning(f"远程版本号格式无效：{url} -> {text!r}")
+        logger.warning(f"远程版本号格式无效：{url} -> {text[:MAX_VERSION_LENGTH]!r}")
     except Exception as e:
         logger.warning(f"获取远程版本失败：{url}：{e}")
     return None
@@ -81,6 +119,9 @@ def fetch_remote_version():
     推送新版本后最长 12 小时内误报"已是最新版本"。
     仅当 raw 全部失败时才降级使用 jsDelivr 的值（可能陈旧，但好过检查失败）。
 
+    CDN 兜底在首轮请求一次；若首轮失败，会在最后一轮再补试一次，
+    避免瞬时抖动导致后续轮次完全拿不到 CDN 结果。
+
     Returns:
         str: 远程版本号（纯数字），全部失败返回 None
     """
@@ -89,7 +130,7 @@ def fetch_remote_version():
         raw = _fetch_version_from(GITHUB_RAW_VERSION_URL)
         if raw:
             return raw
-        if cdn_fallback is None:
+        if cdn_fallback is None and (attempt == 1 or attempt == UPDATE_CHECK_RETRIES):
             cdn_fallback = _fetch_version_from(GITHUB_CDN_VERSION_URL)
         if attempt < UPDATE_CHECK_RETRIES:
             time.sleep(UPDATE_CHECK_BACKOFF)
@@ -97,34 +138,87 @@ def fetch_remote_version():
 
 
 def check_for_updates():
-    """后台任务：抓取远程版本并与本地版本对比，更新 update_check 状态"""
-    remote = fetch_remote_version()
-    now = datetime.now().isoformat()
-    with update_check_lock:
-        if remote is None:
+    """
+    后台任务：抓取远程版本并与本地版本对比，更新 update_check 状态。
+
+    任何异常都会落到 error；finally 保证状态不会永久停留在 checking
+    （否则 trigger_update_check 会永远跳过后续检查）。
+    """
+    try:
+        # 本地版本无效时不参与比较，否则任何远程版本都会被判定为“有更新”
+        if not _is_valid_version(APP_VERSION):
+            logger.error(f"本地版本号无效（{APP_VERSION!r}），跳过更新检查")
+            with update_check_lock:
+                update_check.update({
+                    'status': 'error',
+                    'latest': None,
+                    'checked_at': datetime.now().isoformat(),
+                    'error_code': 'update.error.local_version',
+                })
+            return
+
+        remote = fetch_remote_version()
+        with update_check_lock:
+            update_check['checked_at'] = datetime.now().isoformat()
+            # 远端返回值必须再校验一次（防御：fetch 层异常/被绕过时也不能污染比较逻辑）
+            if not _is_valid_version(remote):
+                update_check.update({
+                    'status': 'error',
+                    'latest': None,
+                    'error_code': 'update.error.network',
+                })
+                return
+            update_check.update({'latest': remote, 'error_code': None})
+            if _parse_version_tuple(remote) > _parse_version_tuple(APP_VERSION):
+                update_check['status'] = 'update-available'
+            else:
+                update_check['status'] = 'up-to-date'
+    except Exception as e:
+        logger.error(f"检查更新失败：{e}")
+        with update_check_lock:
             update_check.update({
                 'status': 'error',
                 'latest': None,
-                'checked_at': now,
-                'error': '无法连接 GitHub'
+                'checked_at': datetime.now().isoformat(),
+                'error_code': 'update.error.network',
             })
-            return
-        update_check.update({'latest': remote, 'checked_at': now, 'error': None})
-        if _parse_version_tuple(remote) > _parse_version_tuple(APP_VERSION):
-            update_check['status'] = 'update-available'
-        else:
-            update_check['status'] = 'up-to-date'
+    finally:
+        # 兜底：任何路径都不能停留在 checking
+        with update_check_lock:
+            if update_check['status'] == 'checking':
+                update_check['status'] = 'error'
+                update_check['error_code'] = update_check.get('error_code') or 'update.error.network'
 
 
 def trigger_update_check():
-    """每次页面打开时调用；若已有检查在进行则复用，否则启动后台检查"""
+    """
+    每次页面打开时调用；若已有检查在进行，或距上次检查不足最小间隔，则跳过。
+    跳过时保留上次结果（up-to-date / update-available / error），
+    前端直接读取缓存结果，避免频繁刷新反复请求上游。
+    """
     with update_check_lock:
         if update_check['status'] == 'checking':
             return
+        last = update_check['checked_at']
+        if last:
+            try:
+                elapsed = (datetime.now() - datetime.fromisoformat(last)).total_seconds()
+            except (TypeError, ValueError):
+                elapsed = None
+            if elapsed is not None and 0 <= elapsed < UPDATE_CHECK_MIN_INTERVAL:
+                return
         update_check['status'] = 'checking'
-        update_check['error'] = None
-    thread = threading.Thread(target=check_for_updates, daemon=True)
-    thread.start()
+        update_check['error_code'] = None
+    try:
+        thread = threading.Thread(target=check_for_updates, daemon=True)
+        thread.start()
+    except Exception as e:
+        # 线程没能启动（如线程数耗尽）时，check_for_updates 里的兜底不会执行，
+        # 必须在这里复位状态，否则会永久停留在 checking。
+        logger.error(f"启动更新检查线程失败：{e}")
+        with update_check_lock:
+            update_check['status'] = 'error'
+            update_check['error_code'] = 'update.error.network'
 
 # 导入 img2pdf（图片转 PDF 无损转换，非必需——有 LibreOffice 作为 fallback）
 try:
@@ -1918,15 +2012,28 @@ def index_en():
 
 @app.route('/api/update-check', methods=['GET'])
 def api_update_check():
-    """获取更新检查结果（供前端轮询）"""
+    """
+    获取更新检查结果（供前端轮询）。
+
+    前端在 status=error 时静默处理、不展示错误提示；error 字段仅用于
+    调试与外部调用排查（按 X-Lang 渲染）。
+    """
+    lang = get_request_lang()
     with update_check_lock:
-        return jsonify({
-            'status': update_check['status'],
-            'local_version': APP_VERSION,
-            'latest_version': update_check['latest'],
-            'error': update_check['error'],
-            'checked_at': update_check['checked_at'],
-        })
+        status = update_check['status']
+        latest = update_check['latest']
+        checked_at = update_check['checked_at']
+        error_code = update_check['error_code']
+    response = jsonify({
+        'status': status,
+        'local_version': APP_VERSION,
+        'latest_version': latest,
+        'error': t(error_code, lang=lang) if error_code else None,
+        'checked_at': checked_at,
+    })
+    # 前端每 2 秒轮询，必须禁用缓存，避免读到旧结果
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 @app.route('/api/printers', methods=['GET'])
 def api_printers():

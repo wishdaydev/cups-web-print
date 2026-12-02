@@ -463,7 +463,7 @@
             const pollTimer = setInterval(async () => {
                 pollCount++;
                 try {
-                    const resp = await apiFetch('/api/update-check');
+                    const resp = await apiFetch('/api/update-check', { cache: 'no-store' });
                     const data = await resp.json();
                     if (data.status === 'checking') {
                         if (pollCount >= UPDATE_POLL_MAX) {
@@ -480,6 +480,10 @@
                         notice.innerHTML = '';
                         document.getElementById('versionTag').textContent = '(已最新)';
                     } else if (data.status === 'error') {
+                        // 设计意图：更新检查是非关键附加功能，失败时静默处理。
+                        // 网络不可达或版本源异常时不向用户提示，避免在打印页
+                        // 制造红色告警、干扰正常打印流程；错误详情仍可通过
+                        // /api/update-check 的 error 字段排查。
                         document.getElementById('versionTag').textContent = '';
                         notice.innerHTML = '';
                     }
