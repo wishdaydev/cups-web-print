@@ -455,7 +455,7 @@
 
         // Update check: poll backend /api/update-check and display result
         const UPDATE_POLL_INTERVAL = 2000;
-        const UPDATE_POLL_MAX = 35; // poll for at most ~70 seconds
+        const UPDATE_POLL_MAX = 45; // poll for at most ~90s (backend worst case ~62s for 3 raw+CDN rounds)
         function checkForUpdate() {
             const notice = document.getElementById('updateNotice');
             if (!notice) return;

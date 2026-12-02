@@ -59,7 +59,6 @@ GITHUB_CDN_VERSION_URL = 'https://cdn.jsdelivr.net/gh/wishday/cups-web-print@mai
 UPDATE_CHECK_TIMEOUT = 10  # 单次请求超时（秒）
 UPDATE_CHECK_RETRIES = 3   # 失败最大重试轮数（每轮先取权威源，再取 CDN 兜底）
 UPDATE_CHECK_BACKOFF = 1   # 重试间隔（秒）
-UPDATE_CHECK_MIN_INTERVAL = 30 * 60  # 两次检查的最小间隔（秒），避免频繁刷新反复请求上游
 MAX_VERSION_RESPONSE_BYTES = 64      # 远程 version 文件允许的最大字节数
 
 # 更新检查状态（模块级，线程安全）
@@ -119,8 +118,9 @@ def fetch_remote_version():
     推送新版本后最长 12 小时内误报"已是最新版本"。
     仅当 raw 全部失败时才降级使用 jsDelivr 的值（可能陈旧，但好过检查失败）。
 
-    CDN 兜底在首轮请求一次；若首轮失败，会在最后一轮再补试一次，
-    避免瞬时抖动导致后续轮次完全拿不到 CDN 结果。
+    CDN 兜底策略：每一轮都先请求权威源 raw，失败则立即请求 CDN。
+    连续 UPDATE_CHECK_RETRIES 轮后仍拿不到 raw 时，返回期间取得的 CDN 版本
+    （可能陈旧，但好过检查失败）；全部失败返回 None。
 
     Returns:
         str: 远程版本号（纯数字），全部失败返回 None
@@ -130,8 +130,9 @@ def fetch_remote_version():
         raw = _fetch_version_from(GITHUB_RAW_VERSION_URL)
         if raw:
             return raw
-        if cdn_fallback is None and (attempt == 1 or attempt == UPDATE_CHECK_RETRIES):
-            cdn_fallback = _fetch_version_from(GITHUB_CDN_VERSION_URL)
+        cdn = _fetch_version_from(GITHUB_CDN_VERSION_URL)
+        if cdn:
+            cdn_fallback = cdn
         if attempt < UPDATE_CHECK_RETRIES:
             time.sleep(UPDATE_CHECK_BACKOFF)
     return cdn_fallback
@@ -191,22 +192,10 @@ def check_for_updates():
 
 
 def trigger_update_check():
-    """
-    每次页面打开时调用；若已有检查在进行，或距上次检查不足最小间隔，则跳过。
-    跳过时保留上次结果（up-to-date / update-available / error），
-    前端直接读取缓存结果，避免频繁刷新反复请求上游。
-    """
+    """每次页面打开时调用；若已有检查在进行则复用，否则启动后台检查"""
     with update_check_lock:
         if update_check['status'] == 'checking':
             return
-        last = update_check['checked_at']
-        if last:
-            try:
-                elapsed = (datetime.now() - datetime.fromisoformat(last)).total_seconds()
-            except (TypeError, ValueError):
-                elapsed = None
-            if elapsed is not None and 0 <= elapsed < UPDATE_CHECK_MIN_INTERVAL:
-                return
         update_check['status'] = 'checking'
         update_check['error_code'] = None
     try:
